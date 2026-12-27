@@ -1,9 +1,10 @@
 // Service Worker — Foodies Cadete PWA
-const CACHE = "foodies-cadete-v1";
-const ASSETS = ["/", "/index.html", "/src/main.jsx"];
+// v2: la app se pide siempre a la red primero (así los cadetes reciben las correcciones al abrirla)
+// y el caché queda solo como respaldo si no hay internet.
+const CACHE = "foodies-cadete-v2";
 
 self.addEventListener("install", e => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(["/", "/index.html"])));
+  e.waitUntil(caches.open(CACHE).then(c => c.addAll(["/", "/index.html"])).catch(() => {}));
   self.skipWaiting();
 });
 
@@ -16,18 +17,11 @@ self.addEventListener("activate", e => {
 
 self.addEventListener("fetch", e => {
   if (e.request.method !== "GET") return;
-  // Supabase: siempre red, sin cache
-  if (e.request.url.includes("supabase.co")) return;
+  if (!e.request.url.startsWith(self.location.origin)) return; // Supabase, WhatsApp, etc.: sin tocar
   e.respondWith(
-    caches.match(e.request).then(cached => {
-      const net = fetch(e.request).then(res => {
-        if (res.ok) {
-          const clone = res.clone();
-          caches.open(CACHE).then(c => c.put(e.request, clone));
-        }
-        return res;
-      }).catch(() => cached);
-      return cached || net;
-    })
+    fetch(e.request).then(res => {
+      if (res.ok) { const clone = res.clone(); caches.open(CACHE).then(c => c.put(e.request, clone)); }
+      return res;
+    }).catch(() => caches.match(e.request).then(c => c || caches.match("/")))
   );
 });

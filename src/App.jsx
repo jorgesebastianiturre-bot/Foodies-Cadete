@@ -15,7 +15,25 @@ const C = {
 };
 
 const gid = () => Math.random().toString(36).substr(2,9);
-const hoy = () => new Date().toISOString().split("T")[0];
+// Fecha en hora LOCAL del celular (antes usaba UTC y desde las 21:00 caía en el día siguiente)
+const fechaLocal = (d=new Date()) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+// Turno y fecha "de negocio" calculados por reloj: de madrugada (antes de las 6) todavía es el turno noche del día anterior
+const turnoPorReloj = () => {
+  const d = new Date(), h = d.getHours();
+  if (h < 6) { const ayer = new Date(d); ayer.setDate(ayer.getDate()-1); return { fecha: fechaLocal(ayer), turno: "Noche" }; }
+  return { fecha: fechaLocal(d), turno: h < 18 ? "Mañana" : "Noche" };
+};
+// El turno que abrió el vendedor en Foodies manda: así el cadete queda en el mismo turno y fecha que ve el local.
+const turnoDelLocal = async () => {
+  try {
+    const { data } = await supabase.from("configuracion").select("valor,activo").eq("id","turno_activo").maybeSingle();
+    if (data?.valor) {
+      const ta = JSON.parse(data.valor);
+      if (ta?.turno && ta?.fecha) return { fecha: ta.fecha, turno: ta.turno, abierto: true };
+    }
+  } catch {}
+  return { ...turnoPorReloj(), abierto: false };
+};
 const fmt = n => `$${Number(n||0).toLocaleString("es-AR")}`;
 const fmtHora = ts => ts ? new Date(ts).toLocaleTimeString("es-AR",{hour:"2-digit",minute:"2-digit"}) : "--:--";
 const minutos = (desde, hasta) => {
@@ -144,48 +162,65 @@ function FichadaScreen({ cadete, onFichado }) {
   const [estado, setEstado] = useState("idle"); // idle | fichando | esperando | habilitado
   const [turnoId, setTurnoId] = useState(null);
   const [cargando, setCargando] = useState(false);
+  const [horaLlegada, setHoraLlegada] = useState(null);
+  const [errorFichar, setErrorFichar] = useState("");
 
-  // Ver si ya tiene turno activo hoy
+  // Ver si ya tiene una fichada abierta (últimas 20 horas, sin importar la fecha de negocio)
   useEffect(() => {
     const checkTurno = async () => {
+      const desde = new Date(Date.now() - 20*3600*1000).toISOString();
       const { data } = await supabase
         .from("turnos_cadete")
         .select("*")
         .eq("empleado_id", cadete.id)
-        .eq("fecha", hoy())
         .is("hora_cierre", null)
-        .order("created_at", { ascending:false })
+        .gte("hora_llegada", desde)
+        .order("hora_llegada", { ascending:false })
         .limit(1)
-        .single();
+        .maybeSingle();
       if (data) {
         setTurnoId(data.id);
         if (data.estado === "habilitado") { onFichado(data); }
-        else { setEstado("esperando"); }
+        else { setEstado("esperando"); setHoraLlegada(data.hora_llegada); }
       }
     };
     checkTurno();
-    // Polling cada 10s para detectar habilitación
-    const interval = setInterval(async () => {
-      if (!turnoId) return;
-      const { data } = await supabase.from("turnos_cadete").select("*").eq("id", turnoId).single();
-      if (data?.estado === "habilitado") { clearInterval(interval); onFichado(data); }
-    }, 10000);
+  }, []); // eslint-disable-line
+
+  // Mientras espera: revisa cada 5s si lo habilitaron y alinea fecha/turno con el turno abierto en el local
+  useEffect(() => {
+    if (!turnoId) return;
+    const tick = async () => {
+      const { data } = await supabase.from("turnos_cadete").select("*").eq("id", turnoId).maybeSingle();
+      if (!data) return;
+      if (data.estado === "habilitado") { onFichado(data); return; }
+      if (data.estado === "bloqueado" || data.hora_cierre) { setTurnoId(null); setEstado("idle"); return; }
+      const loc = await turnoDelLocal();
+      if (loc.abierto && (loc.fecha !== data.fecha || loc.turno !== data.turno)) {
+        await supabase.from("turnos_cadete").update({ fecha: loc.fecha, turno: loc.turno }).eq("id", turnoId).eq("estado","esperando");
+      }
+    };
+    tick();
+    const interval = setInterval(tick, 5000);
     return () => clearInterval(interval);
-  }, [turnoId]);
+  }, [turnoId]); // eslint-disable-line
 
   const fichar = async () => {
     setCargando(true);
-    // Detectar turno actual
-    const hora = new Date().getHours();
-    const turno = hora >= 6 && hora < 18 ? "Mañana" : "Noche";
+    setErrorFichar("");
+    const { fecha, turno } = await turnoDelLocal();
     const id = gid();
+    const llegada = new Date().toISOString();
     const { data, error } = await supabase.from("turnos_cadete").insert({
       id, empleado_id: cadete.id, nombre_cadete: cadete.nombre,
-      fecha: hoy(), turno, estado: "esperando", hora_llegada: new Date().toISOString()
+      fecha, turno, estado: "esperando", hora_llegada: llegada
     }).select().single();
     if (!error && data) {
+      setHoraLlegada(llegada);
       setTurnoId(data.id);
       setEstado("esperando");
+    } else {
+      setErrorFichar("No se pudo fichar. Revisá tu internet y probá de nuevo.");
     }
     setCargando(false);
   };
@@ -200,7 +235,7 @@ function FichadaScreen({ cadete, onFichado }) {
         </div>
         <div style={{ background:C.card, border:`1px solid ${C.border}`, borderRadius:12, padding:16, marginBottom:20 }}>
           <div style={{ fontSize:12, color:C.muted }}>Hora de llegada</div>
-          <div style={{ fontSize:20, fontWeight:800, color:C.accent }}>{fmtHora(new Date().toISOString())}</div>
+          <div style={{ fontSize:20, fontWeight:800, color:C.accent }}>{fmtHora(horaLlegada)}</div>
         </div>
         <div style={{ fontSize:12, color:C.muted }}>Actualizando automáticamente...</div>
       </div>
@@ -220,6 +255,7 @@ function FichadaScreen({ cadete, onFichado }) {
         <button style={S.btn("primary",true)} onClick={fichar} disabled={cargando}>
           {cargando ? "Registrando..." : "📍 Fichar ingreso"}
         </button>
+        {errorFichar && <div style={{ color:C.danger, fontSize:13, textAlign:"center" }}>{errorFichar}</div>}
       </div>
     </div>
   );
@@ -245,7 +281,8 @@ function MainScreen({ cadete, turno, onCerrar }) {
       const nuevos = [];
       for (const p of pendientes) {
         try {
-          await supabase.from("rendiciones_cadete").upsert(p);
+          const { error } = await supabase.from("rendiciones_cadete").upsert(p);
+          if (error) nuevos.push(p);
         } catch { nuevos.push(p); }
       }
       setPendientes(nuevos);
@@ -299,7 +336,7 @@ function MainScreen({ cadete, turno, onCerrar }) {
       <div style={S.header}>
         <div>
           <div style={{ fontSize:16, fontWeight:800, color:C.accent }}>🛵 {cadete.nombre}</div>
-          <div style={{ fontSize:11, color:C.muted }}>Turno {turno.turno} · {fmtHora(turno.hora_habilitacion)}</div>
+          <div style={{ fontSize:11, color:C.muted }}>Turno {turno.turno} · {fmtHora(turno.hora_habilitacion||turno.hora_llegada)}</div>
         </div>
         <div style={{ display:"flex", gap:8, alignItems:"center" }}>
           {sinc && <div style={{ fontSize:11, color:C.warn }}>↑ Sincronizando...</div>}
@@ -419,7 +456,7 @@ function NuevaEntrega({ cadete, turno, onGuardar, onVolver }) {
   useEffect(() => {
     if (!comanda || comanda.length < 5) return;
     const buscarCliente = async () => {
-      const { data } = await supabase.from("facturas").select("cliente,cliente_id").eq("comanda", comanda).limit(1).single();
+      const { data } = await supabase.from("facturas").select("cliente,cliente_id").eq("comanda", comanda).limit(1).maybeSingle();
       if (data?.cliente) setClienteNombre(data.cliente);
     };
     buscarCliente();
@@ -443,7 +480,7 @@ function NuevaEntrega({ cadete, turno, onGuardar, onVolver }) {
       empleado_id: cadete.id,
       nombre_cadete: cadete.nombre,
       comanda: comanda.trim(),
-      fecha: hoy(),
+      fecha: turno.fecha,
       turno: turno.turno,
       monto: parseFloat(monto.replace(/\D/g,"")) || 0,
       cliente_nombre: clienteNombre || null,
