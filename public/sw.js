@@ -4,7 +4,7 @@
 const CACHE = "foodies-cadete-v2";
 
 self.addEventListener("install", e => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(["/", "/index.html"])).catch(() => {}));
+  e.waitUntil(caches.open(CACHE).then(c => c.addAll(["./", "./index.html"])).catch(() => {}));
   self.skipWaiting();
 });
 
@@ -22,6 +22,6 @@ self.addEventListener("fetch", e => {
     fetch(e.request).then(res => {
       if (res.ok) { const clone = res.clone(); caches.open(CACHE).then(c => c.put(e.request, clone)); }
       return res;
-    }).catch(() => caches.match(e.request).then(c => c || caches.match("/")))
+    }).catch(() => caches.match(e.request).then(c => c || caches.match("./index.html")))
   );
 });

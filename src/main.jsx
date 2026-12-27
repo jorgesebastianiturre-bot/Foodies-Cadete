@@ -5,7 +5,7 @@ import App from "./App.jsx";
 // Registrar Service Worker para PWA offline
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/sw.js").catch(() => {});
+    navigator.serviceWorker.register("./sw.js").catch(() => {});
   });
 }
 
