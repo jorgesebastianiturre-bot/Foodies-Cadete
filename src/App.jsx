@@ -46,6 +46,87 @@ const LOCAL_KEY = "foodies_cadete_pendientes";
 const getPendientes = () => { try { return JSON.parse(localStorage.getItem(LOCAL_KEY)||"[]"); } catch { return []; } };
 const setPendientes = d => { try { localStorage.setItem(LOCAL_KEY, JSON.stringify(d)); } catch {} };
 
+// ── BANDEJA DE SALIDA: todo lo que el cadete hace se guarda primero en el celu y se envía apenas hay señal ──
+const OUTBOX_KEY = "foodies_cadete_outbox";
+const getOutbox = () => { try { return JSON.parse(localStorage.getItem(OUTBOX_KEY)||"[]"); } catch { return []; } };
+const setOutbox = d => { try { localStorage.setItem(OUTBOX_KEY, JSON.stringify(d)); return true; } catch { return false; } };
+let flushing = false;
+const flush = async () => {
+  if (flushing) return;
+  flushing = true;
+  try {
+    const box = getOutbox();
+    if (!box.length) return;
+    const resto = [];
+    let corte = false;
+    for (const op of box) {
+      if (corte) { resto.push(op); continue; }
+      try {
+        const r = op.op === "insert"
+          ? await supabase.from(op.tabla).insert(op.datos)
+          : await supabase.from(op.tabla).update(op.datos).eq("id", op.id);
+        if (r.error) {
+          if (r.error.code === "23505") continue; // ya estaba guardado
+          if (/fetch|network|load failed/i.test(r.error.message||"")) { corte = true; resto.push(op); }
+          else { op.intentos = (op.intentos||0) + 1; if (op.intentos < 30) resto.push(op); }
+        }
+      } catch { corte = true; resto.push(op); }
+    }
+    // lo que se agregó mientras se enviaba no se pierde
+    const actual = getOutbox();
+    const idsEnviados = new Set(box.map(o=>o.qid));
+    const nuevos = actual.filter(o => !idsEnviados.has(o.qid));
+    setOutbox([...resto, ...nuevos]);
+  } finally {
+    flushing = false;
+    try { window.dispatchEvent(new Event("outbox")); } catch {}
+  }
+};
+const enviar = (tabla, op, id, datos) => {
+  const item = { qid: gid(), tabla, op, id, datos };
+  let ok = setOutbox([...getOutbox(), item]);
+  if (!ok) { // memoria llena: se guarda sin fotos antes que perder la entrega
+    const sinFotos = { ...item, datos: { ...datos, foto_salida: undefined, foto_entrega: undefined, foto_url: undefined } };
+    setOutbox([...getOutbox(), sinFotos]);
+  }
+  try { window.dispatchEvent(new Event("outbox")); } catch {}
+  flush();
+};
+// Muestra lo pendiente de enviar encima de lo que viene del servidor
+const aplicarOutbox = (tabla, filas, filtro) => {
+  let out = [...(filas||[])];
+  for (const o of getOutbox().filter(x => x.tabla === tabla)) {
+    if (o.op === "insert") { if (filtro(o.datos) && !out.some(r => r.id === o.datos.id)) out.unshift(o.datos); }
+    else out = out.map(r => r.id === o.id ? { ...r, ...o.datos } : r);
+  }
+  return out;
+};
+// Achica la foto (la cámara del celu saca 4-8 MB) para que entre en la memoria y viaje rápido
+const comprimirFoto = (file) => new Promise((res) => {
+  const reader = new FileReader();
+  reader.onload = ev => {
+    const img = new Image();
+    img.onload = () => {
+      const max = 900, k = Math.min(1, max / Math.max(img.width, img.height));
+      const c = document.createElement("canvas");
+      c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      res(c.toDataURL("image/jpeg", 0.6));
+    };
+    img.onerror = () => res(ev.target.result);
+    img.src = ev.target.result;
+  };
+  reader.onerror = () => res(null);
+  reader.readAsDataURL(file);
+});
+const LOCAL_TURNO = "foodies_cadete_turno";
+const getTurnoLocal = () => { try { return JSON.parse(localStorage.getItem(LOCAL_TURNO)||"null"); } catch { return null; } };
+const setTurnoLocal = d => { try { localStorage.setItem(LOCAL_TURNO, JSON.stringify(d)); } catch {} };
+const clearTurnoLocal = () => { try { localStorage.removeItem(LOCAL_TURNO); } catch {} };
+const LOCAL_REND = "foodies_cadete_rend_";
+const getRendLocal = id => { try { return JSON.parse(localStorage.getItem(LOCAL_REND+id)||"[]"); } catch { return []; } };
+const setRendLocal = (id, d) => { try { localStorage.setItem(LOCAL_REND+id, JSON.stringify(d.map(r=>({...r, foto_salida:undefined, foto_entrega:undefined})))); } catch {} };
+
 const LOCAL_SESSION = "foodies_cadete_session";
 const getSession = () => { try { return JSON.parse(localStorage.getItem(LOCAL_SESSION)||"null"); } catch { return null; } };
 const setSession = d => { try { localStorage.setItem(LOCAL_SESSION, JSON.stringify(d)); } catch {} };
@@ -158,11 +239,14 @@ function LoginScreen({ onLogin }) {
 // ══════════════════════════════════════════
 // PANTALLA FICHADA (esperando habilitación)
 // ══════════════════════════════════════════
-function FichadaScreen({ cadete, onFichado }) {
-  const [estado, setEstado] = useState("idle"); // idle | fichando | esperando | habilitado
-  const [turnoId, setTurnoId] = useState(null);
+function FichadaScreen({ cadete, onFichado, inicial }) {
+  const [estado, setEstado] = useState(inicial ? "esperando" : "idle"); // idle | fichando | esperando | habilitado
+  const [turnoId, setTurnoId] = useState(inicial ? inicial.id : null);
+  const [fichada, setFichada] = useState(inicial || null);
+  const [online, setOnline] = useState(navigator.onLine);
+  useEffect(() => { const a=()=>setOnline(true), b=()=>setOnline(false); window.addEventListener("online",a); window.addEventListener("offline",b); return ()=>{window.removeEventListener("online",a);window.removeEventListener("offline",b);}; }, []);
   const [cargando, setCargando] = useState(false);
-  const [horaLlegada, setHoraLlegada] = useState(null);
+  const [horaLlegada, setHoraLlegada] = useState(inicial ? inicial.hora_llegada : null);
   const [errorFichar, setErrorFichar] = useState("");
 
   // Ver si ya tiene una fichada abierta (últimas 20 horas, sin importar la fecha de negocio)
@@ -191,10 +275,12 @@ function FichadaScreen({ cadete, onFichado }) {
   useEffect(() => {
     if (!turnoId) return;
     const tick = async () => {
-      const { data } = await supabase.from("turnos_cadete").select("*").eq("id", turnoId).maybeSingle();
+      flush();
+      let data = null;
+      try { ({ data } = await supabase.from("turnos_cadete").select("*").eq("id", turnoId).maybeSingle()); } catch {}
       if (!data) return;
       if (data.estado === "habilitado") { onFichado(data); return; }
-      if (data.estado === "bloqueado" || data.hora_cierre) { setTurnoId(null); setEstado("idle"); return; }
+      if (data.estado === "bloqueado" || data.hora_cierre) { clearTurnoLocal(); setFichada(null); setTurnoId(null); setEstado("idle"); return; }
       const loc = await turnoDelLocal();
       if (loc.abierto && (loc.fecha !== data.fecha || loc.turno !== data.turno)) {
         await supabase.from("turnos_cadete").update({ fecha: loc.fecha, turno: loc.turno }).eq("id", turnoId).eq("estado","esperando");
@@ -209,19 +295,15 @@ function FichadaScreen({ cadete, onFichado }) {
     setCargando(true);
     setErrorFichar("");
     const { fecha, turno } = await turnoDelLocal();
-    const id = gid();
     const llegada = new Date().toISOString();
-    const { data, error } = await supabase.from("turnos_cadete").insert({
-      id, empleado_id: cadete.id, nombre_cadete: cadete.nombre,
-      fecha, turno, estado: "esperando", hora_llegada: llegada
-    }).select().single();
-    if (!error && data) {
-      setHoraLlegada(llegada);
-      setTurnoId(data.id);
-      setEstado("esperando");
-    } else {
-      setErrorFichar("No se pudo fichar. Revisá tu internet y probá de nuevo.");
-    }
+    const reg = { id: gid(), empleado_id: cadete.id, nombre_cadete: cadete.nombre,
+      fecha, turno, estado: "esperando", hora_llegada: llegada };
+    enviar("turnos_cadete", "insert", reg.id, reg); // se guarda en el celu y se envía apenas hay señal
+    setTurnoLocal(reg);
+    setFichada(reg);
+    setHoraLlegada(llegada);
+    setTurnoId(reg.id);
+    setEstado("esperando");
     setCargando(false);
   };
 
@@ -238,6 +320,14 @@ function FichadaScreen({ cadete, onFichado }) {
           <div style={{ fontSize:20, fontWeight:800, color:C.accent }}>{fmtHora(horaLlegada)}</div>
         </div>
         <div style={{ fontSize:12, color:C.muted }}>Actualizando automáticamente...</div>
+        {(!online || getOutbox().some(o => o.tabla==="turnos_cadete" && o.id===turnoId)) && fichada && (
+          <div style={{ marginTop:20 }}>
+            <div style={{ fontSize:12, color:C.danger, marginBottom:8 }}>📵 Sin señal: tu llegada queda guardada y se avisa sola al local cuando vuelva.</div>
+            <button style={S.btn("warn")} onClick={() => onFichado({ ...fichada, estado:"habilitado", _local:true })}>
+              Empezar a trabajar sin conexión
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -268,47 +358,27 @@ function MainScreen({ cadete, turno, onCerrar }) {
   const [vista, setVista] = useState("home"); // home | nueva | detalle
   const [rendiciones, setRendiciones] = useState([]);
   const [rendSelec, setRendSelec] = useState(null);
-  const [sinc, setSinc] = useState(false);
 
   useEffect(() => { cargarRendiciones(); }, []);
-
-  // Sincronizar pendientes offline al tener conexión
   useEffect(() => {
-    const syncPendientes = async () => {
-      const pendientes = getPendientes();
-      if (!pendientes.length) return;
-      setSinc(true);
-      const nuevos = [];
-      for (const p of pendientes) {
-        try {
-          const { error } = await supabase.from("rendiciones_cadete").upsert(p);
-          if (error) nuevos.push(p);
-        } catch { nuevos.push(p); }
-      }
-      setPendientes(nuevos);
-      setSinc(false);
-      cargarRendiciones();
-    };
-    window.addEventListener("online", syncPendientes);
-    syncPendientes();
-    return () => window.removeEventListener("online", syncPendientes);
-  }, []);
+    const refrescar = () => cargarRendiciones();
+    window.addEventListener("outbox", refrescar);
+    const iv = setInterval(() => { if (navigator.onLine) cargarRendiciones(); }, 20000);
+    return () => { window.removeEventListener("outbox", refrescar); clearInterval(iv); };
+  }, []); // eslint-disable-line
 
   const cargarRendiciones = async () => {
-    const { data } = await supabase
-      .from("rendiciones_cadete")
-      .select("*")
-      .eq("turno_cadete_id", turno.id)
-      .order("created_at", { ascending:false });
-    if (data) setRendiciones(data);
-    // También mostrar los guardados offline
-    const pendientes = getPendientes().filter(p => p.turno_cadete_id === turno.id);
-    if (pendientes.length) {
-      setRendiciones(prev => {
-        const ids = new Set(prev.map(r=>r.id));
-        return [...pendientes.filter(p=>!ids.has(p.id)), ...prev];
-      });
-    }
+    let data = null;
+    try {
+      const r = await supabase.from("rendiciones_cadete").select("*").eq("turno_cadete_id", turno.id).order("created_at", { ascending:false });
+      data = r.data;
+    } catch {}
+    setRendiciones(prev => {
+      const base = data || (prev.length ? prev : getRendLocal(turno.id));
+      const out = aplicarOutbox("rendiciones_cadete", base, d => d.turno_cadete_id === turno.id);
+      if (data) setRendLocal(turno.id, data);
+      return out;
+    });
   };
 
   const totalEfectivo = rendiciones.filter(r=>r.estado==="entregado").reduce((s,r)=>s+Number(r.monto_efectivo||0),0);
@@ -323,7 +393,7 @@ function MainScreen({ cadete, turno, onCerrar }) {
       return;
     }
     if (!confirm(`¿Cerrar turno?\n\nEfectivo a rendir: ${fmt(totalEfectivo)}\nTransferencias: ${fmt(totalTransfer)}`)) return;
-    await supabase.from("turnos_cadete").update({ hora_cierre: new Date().toISOString(), estado:"cerrado" }).eq("id", turno.id);
+    enviar("turnos_cadete", "update", turno.id, { hora_cierre: new Date().toISOString(), estado:"cerrado" });
     onCerrar();
   };
 
@@ -339,8 +409,7 @@ function MainScreen({ cadete, turno, onCerrar }) {
           <div style={{ fontSize:11, color:C.muted }}>Turno {turno.turno} · {fmtHora(turno.hora_habilitacion||turno.hora_llegada)}</div>
         </div>
         <div style={{ display:"flex", gap:8, alignItems:"center" }}>
-          {sinc && <div style={{ fontSize:11, color:C.warn }}>↑ Sincronizando...</div>}
-          {!navigator.onLine && <div style={{ fontSize:11, color:C.danger }}>📵 Sin internet</div>}
+          <EstadoRed />
         </div>
       </div>
 
@@ -407,8 +476,9 @@ function MainScreen({ cadete, turno, onCerrar }) {
                         onClick={async()=>{
                           const montoEf = r.monto_efectivo || r.monto;
                           if(!confirm(`¿Rendiste $${Number(montoEf).toLocaleString("es-AR")} en efectivo de la comanda #${r.comanda}?`)) return;
-                          await supabase.from("rendiciones_cadete").update({ rendicion_estado:"rendido", rendicion_hora: new Date().toISOString() }).eq("id", r.id);
-                          setRendiciones(prev => prev.map(x => x.id===r.id ? {...x, rendicion_estado:"rendido", rendicion_hora: new Date().toISOString()} : x));
+                          const horaR = new Date().toISOString();
+                          enviar("rendiciones_cadete", "update", r.id, { rendicion_estado:"rendido", rendicion_hora: horaR });
+                          setRendiciones(prev => prev.map(x => x.id===r.id ? {...x, rendicion_estado:"rendido", rendicion_hora: horaR} : x));
                         }}>
                         💵 Rendir efectivo al vendedor
                       </button>
@@ -456,8 +526,10 @@ function NuevaEntrega({ cadete, turno, onGuardar, onVolver }) {
   useEffect(() => {
     if (!comanda || comanda.length < 5) return;
     const buscarCliente = async () => {
-      const { data } = await supabase.from("facturas").select("cliente,cliente_id").eq("comanda", comanda).limit(1).maybeSingle();
-      if (data?.cliente) setClienteNombre(data.cliente);
+      try {
+        const { data } = await supabase.from("facturas").select("cliente,cliente_id").eq("comanda", comanda).limit(1).maybeSingle();
+        if (data?.cliente) setClienteNombre(data.cliente);
+      } catch {}
     };
     buscarCliente();
   }, [comanda]);
@@ -465,9 +537,7 @@ function NuevaEntrega({ cadete, turno, onGuardar, onVolver }) {
   const tomarFoto = e => {
     const file = e.target.files[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = ev => setFoto(ev.target.result);
-    reader.readAsDataURL(file);
+    comprimirFoto(file).then(d => setFoto(d));
   };
 
   const salir = async () => {
@@ -492,13 +562,8 @@ function NuevaEntrega({ cadete, turno, onGuardar, onVolver }) {
       estado: "en_camino",
       medio_pago: null,
     };
-    // Guardar en Supabase si hay conexión, si no, guardar offline
-    if (navigator.onLine) {
-      const { error } = await supabase.from("rendiciones_cadete").insert(reg);
-      if (error) { const p = getPendientes(); setPendientes([...p, reg]); }
-    } else {
-      const p = getPendientes(); setPendientes([...p, reg]);
-    }
+    // Se guarda en el celu y se envía apenas hay señal
+    enviar("rendiciones_cadete", "insert", reg.id, reg);
     setCargando(false);
     onGuardar();
   };
@@ -608,15 +673,8 @@ function DetalleEntrega({ rend, onVolver, onActualizar }) {
       whatsapp_enviado: false,
     };
 
-    if (navigator.onLine) {
-      await supabase.from("rendiciones_cadete").update(update).eq("id", rend.id);
-    } else {
-      const p = getPendientes();
-      const idx = p.findIndex(x=>x.id===rend.id);
-      if (idx>=0) p[idx] = {...p[idx], ...update};
-      else p.push({...rend, ...update});
-      setPendientes(p);
-    }
+    // Se guarda en el celu y se envía apenas hay señal; Foodies avisa a la vendedora apenas llega
+    enviar("rendiciones_cadete", "update", rend.id, update);
 
     // WhatsApp al local
     const mins = tiempoEntrega || minutos(rend.hora_salida, ahora);
@@ -625,7 +683,8 @@ function DetalleEntrega({ rend, onVolver, onActualizar }) {
       : `${pago}: ${fmt(rend.monto)}`;
     const msg = `🛵 *Comanda #${rend.comanda} entregada*\n👤 Cadete: ${rend.nombre_cadete}\n💰 ${pagoTxt}${rend.cliente_nombre ? `\n📍 Cliente: ${rend.cliente_nombre}` : ""}${mins ? `\n⏱ Tiempo: ${mins} min` : ""}`;
     const waUrl = `https://wa.me/${WA_NUM}?text=${encodeURIComponent(msg)}`;
-    window.open(waUrl, "_blank");
+    if (navigator.onLine) window.open(waUrl, "_blank");
+    else alert("📵 Sin internet: la entrega quedó guardada y se le avisa sola al local cuando vuelva la señal.");
 
     setCargando(false);
     onActualizar();
@@ -640,11 +699,11 @@ function DetalleEntrega({ rend, onVolver, onActualizar }) {
     setCargando(true);
     const ef = nuevoPago==="Mixto" ? parseFloat(nuevoMixEf)||0 : nuevoPago==="Efectivo" ? rend.monto : 0;
     const tr = nuevoPago==="Mixto" ? parseFloat(nuevoMixTr)||0 : nuevoPago==="Transferencia" ? rend.monto : 0;
-    await supabase.from("rendiciones_cadete").update({
+    enviar("rendiciones_cadete", "update", rend.id, {
       medio_pago: nuevoPago,
       monto_efectivo: ef || null,
       monto_transferencia: tr || null,
-    }).eq("id", rend.id);
+    });
     setCargando(false);
     setCorrigiendoPago(false);
     onActualizar();
@@ -721,7 +780,7 @@ function DetalleEntrega({ rend, onVolver, onActualizar }) {
         {/* Foto entrega opcional */}
         <input ref={fileRef} type="file" accept="image/*" capture="environment" style={{ display:"none" }} onChange={e=>{
           const file=e.target.files[0]; if(!file) return;
-          const r=new FileReader(); r.onload=ev=>setFotoEntrega(ev.target.result); r.readAsDataURL(file);
+          comprimirFoto(file).then(d=>setFotoEntrega(d));
         }} />
         {fotoEntrega
           ? <div style={{ marginBottom:12, position:"relative" }}>
@@ -775,15 +834,58 @@ function DetalleEntrega({ rend, onVolver, onActualizar }) {
 // ══════════════════════════════════════════
 // APP ROOT
 // ══════════════════════════════════════════
+function EstadoRed() {
+  const [n, setN] = useState(getOutbox().length);
+  const [on, setOn] = useState(navigator.onLine);
+  useEffect(() => {
+    const u = () => { setN(getOutbox().length); setOn(navigator.onLine); };
+    window.addEventListener("outbox", u); window.addEventListener("online", u); window.addEventListener("offline", u);
+    const iv = setInterval(u, 4000);
+    return () => { window.removeEventListener("outbox", u); window.removeEventListener("online", u); window.removeEventListener("offline", u); clearInterval(iv); };
+  }, []);
+  if (on && !n) return null;
+  return <div style={{ fontSize:11, color: on ? C.warn : C.danger, textAlign:"right" }}>
+    {on ? `↑ Enviando ${n}...` : `📵 Sin internet${n ? ` · ${n} sin enviar` : ""}`}
+  </div>;
+}
+
 export default function App() {
   const [cadete, setCadete] = useState(() => getSession());
-  const [turno, setTurno] = useState(null);
+  const guardado = getTurnoLocal();
+  const [turno, setTurno] = useState(() => (guardado && guardado.estado === "habilitado" && getSession()?.id === guardado.empleado_id) ? guardado : null);
+  const [fichadaPend] = useState(() => (guardado && guardado.estado === "esperando" && getSession()?.id === guardado.empleado_id) ? guardado : null);
+
+  // Envío automático de todo lo pendiente
+  useEffect(() => {
+    try { // pasa lo guardado por la versión anterior a la bandeja nueva
+      const viejos = getPendientes();
+      if (viejos.length) { setOutbox([...getOutbox(), ...viejos.map(d => ({ qid: gid(), tabla:"rendiciones_cadete", op:"insert", id:d.id, datos:d }))]); setPendientes([]); }
+    } catch {}
+    flush();
+    const iv = setInterval(flush, 15000);
+    window.addEventListener("online", flush);
+    return () => { clearInterval(iv); window.removeEventListener("online", flush); };
+  }, []);
+
+  // Si el local cerró o bloqueó el turno, se sale solo
+  useEffect(() => {
+    if (!turno) return;
+    const chk = async () => {
+      if (!navigator.onLine) return;
+      try {
+        const { data } = await supabase.from("turnos_cadete").select("estado,hora_cierre").eq("id", turno.id).maybeSingle();
+        if (data && (data.hora_cierre || data.estado === "bloqueado" || data.estado === "cerrado")) { clearTurnoLocal(); setTurno(null); }
+      } catch {}
+    };
+    const iv = setInterval(chk, 30000);
+    return () => clearInterval(iv);
+  }, [turno?.id]); // eslint-disable-line
 
   const handleLogin = session => { setCadete(session); setTurno(null); };
-  const handleFichado = turnoData => { setTurno(turnoData); };
-  const handleCerrar = () => { clearSession(); setCadete(null); setTurno(null); };
+  const handleFichado = turnoData => { setTurnoLocal(turnoData); setTurno(turnoData); };
+  const handleCerrar = () => { clearTurnoLocal(); clearSession(); setCadete(null); setTurno(null); };
 
   if (!cadete) return <LoginScreen onLogin={handleLogin} />;
-  if (!turno) return <FichadaScreen cadete={cadete} onFichado={handleFichado} />;
+  if (!turno) return <FichadaScreen cadete={cadete} onFichado={handleFichado} inicial={fichadaPend} />;
   return <MainScreen cadete={cadete} turno={turno} onCerrar={handleCerrar} />;
 }

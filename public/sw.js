@@ -15,6 +15,13 @@ self.addEventListener("activate", e => {
   self.clients.claim();
 });
 
+// La página avisa qué archivos usa, y se guardan todos para poder abrir la app sin internet
+self.addEventListener("message", e => {
+  if (e.data && e.data.tipo === "guardar" && Array.isArray(e.data.urls)) {
+    e.waitUntil(caches.open(CACHE).then(c => Promise.all(e.data.urls.map(u => c.add(u).catch(() => {})))));
+  }
+});
+
 self.addEventListener("fetch", e => {
   if (e.request.method !== "GET") return;
   if (!e.request.url.startsWith(self.location.origin)) return; // Supabase, WhatsApp, etc.: sin tocar
