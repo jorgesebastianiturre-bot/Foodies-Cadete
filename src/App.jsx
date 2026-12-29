@@ -173,7 +173,7 @@ function LoginScreen({ onLogin }) {
       const { data, error: err } = await supabase
         .from("empleados")
         .select("id,nombre,usuario,rol,activo")
-        .eq("usuario", nombre.trim().toLowerCase())
+        .ilike("usuario", nombre.trim().replace(/[\\%_]/g, "\\$&"))
         .eq("rol", "Cadete")
         .eq("activo", true);
       if (err) {
